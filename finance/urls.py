@@ -10,6 +10,7 @@ from .views import (
     PayUMobileHashView,
     PayUPaymentStatusView,
     PayUSandboxTestPageView,
+    PayUSandboxCheckoutSimulatorView,
     HandlingFeeSlabsView,
 )
 
@@ -26,5 +27,6 @@ urlpatterns = [
     path("payu/mobile-hash/", PayUMobileHashView.as_view(), name="payu-mobile-hash"),
     path("payu/status/<str:txnid>/", PayUPaymentStatusView.as_view(), name="payu-status"),
     path("payu/sandbox-test/", PayUSandboxTestPageView.as_view(), name="payu-sandbox-test"),
+    path("payu/sandbox-checkout/", PayUSandboxCheckoutSimulatorView.as_view(), name="payu-sandbox-checkout"),
     path("", include(router.urls)),
 ]

@@ -843,6 +843,7 @@ from .payu import (
     build_user_credentials,
     calculate_command_hash,
     calculate_request_hash,
+    calculate_response_hash,
     estimate_subscription_amount,
     fetch_payu_verify_payment,
     format_payu_amount,
@@ -850,6 +851,7 @@ from .payu import (
     generate_seamless_sdk_hashes,
     generate_txnid,
     get_payu_config,
+    is_payu_test_gateway_reachable,
     reconcile_payu_callback,
     verify_response_hash,
 )
@@ -1132,6 +1134,22 @@ class PayUInitiateView(APIView):
             "environment": sdk_environment,
         }
 
+        sandbox_checkout_url = request.build_absolute_uri("/api/erp/finance/payu/sandbox-checkout/")
+        if request.is_secure() or request.META.get("HTTP_X_FORWARDED_PROTO") == "https":
+            if sandbox_checkout_url.startswith("http://"):
+                sandbox_checkout_url = "https://" + sandbox_checkout_url[7:]
+
+        use_local_sandbox = bool(request.data.get("use_local_sandbox")) or (
+            cfg["mode"] == "TEST" and not is_payu_test_gateway_reachable()
+        )
+        effective_action_url = sandbox_checkout_url if use_local_sandbox else cfg["action_url"]
+        raw_salt = cfg["salt"] or ""
+        salt_hint = (
+            f"{raw_salt[:4]}...{raw_salt[-4:]} (len={len(raw_salt)})"
+            if len(raw_salt) >= 8
+            else f"len={len(raw_salt)}"
+        )
+
         return Response(
             {
                 "payment_id": str(payment.id),
@@ -1143,8 +1161,11 @@ class PayUInitiateView(APIView):
                 "payu_env": cfg["mode"],
                 "environment": sdk_environment,
                 "is_production": cfg["mode"] == "LIVE",
-                "action_url": cfg["action_url"],
-                "payu_action_url": cfg["action_url"],
+                "action_url": effective_action_url,
+                "payu_action_url": effective_action_url,
+                "payu_gateway_url": cfg["action_url"],
+                "sandbox_fallback_active": use_local_sandbox,
+                "salt_hint": salt_hint,
                 "user_credentials": user_credentials,
                 "params": params,
                 "form_fields": form_fields,
@@ -1404,6 +1425,178 @@ class PayUSandboxTestPageView(APIView):
             "finance/payu_sandbox_test.html",
             {"payu_mode": cfg["mode"], "payu_key": cfg["key"]},
         )
+
+
+@method_decorator(csrf_exempt, name="dispatch")
+class PayUSandboxCheckoutSimulatorView(APIView):
+    """
+    POST / GET /api/erp/finance/payu/sandbox-checkout/
+    Built-in PayU Sandbox Hosted Checkout page used when `PAYU_MODE == "TEST"` and
+    `https://test.payu.in/_payment` is experiencing upstream gateway timeouts (504).
+    Validates the incoming request hash, displays the order/bill/subscription summary,
+    and lets the tester complete a simulated Success (UPI / Card / NetBanking) or Failure
+    payment that posts a cryptographically signed PayU reverse-hash callback to
+    `/api/erp/finance/payu/callback/`.
+    """
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    def _render_checkout(self, request, data: dict):
+        import html
+        import secrets
+
+        cfg = get_payu_config()
+        if cfg["mode"] != "TEST":
+            return Response(
+                {"detail": "Sandbox checkout simulator is only available in TEST mode."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        fields = {
+            "key": str(data.get("key") or cfg["key"]),
+            "txnid": str(data.get("txnid") or ""),
+            "amount": str(data.get("amount") or "0.00"),
+            "productinfo": str(data.get("productinfo") or ""),
+            "firstname": str(data.get("firstname") or "Customer"),
+            "email": str(data.get("email") or ""),
+            "phone": str(data.get("phone") or ""),
+            "surl": str(data.get("surl") or request.build_absolute_uri("/api/erp/finance/payu/callback/")),
+            "furl": str(data.get("furl") or request.build_absolute_uri("/api/erp/finance/payu/callback/")),
+            "udf1": str(data.get("udf1") or ""),
+            "udf2": str(data.get("udf2") or ""),
+            "udf3": str(data.get("udf3") or ""),
+            "udf4": str(data.get("udf4") or ""),
+            "udf5": str(data.get("udf5") or ""),
+        }
+        received_req_hash = str(data.get("hash") or "").strip().lower()
+        expected_req_hash = calculate_request_hash(fields, salt=cfg["salt"])
+        hash_valid = bool(received_req_hash and received_req_hash == expected_req_hash)
+
+        success_payload = {**fields, "status": "success"}
+        failure_payload = {**fields, "status": "failure"}
+        success_hash = calculate_response_hash(success_payload, salt=cfg["salt"])
+        failure_hash = calculate_response_hash(failure_payload, salt=cfg["salt"])
+        mihpayid = str(secrets.randbelow(9000000000) + 1000000000)
+        bank_ref = f"SIM{secrets.token_hex(5).upper()}"
+
+        hidden_inputs = "\n".join(
+            f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}" />'
+            for k, v in fields.items()
+        )
+
+        page_html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PayU Sandbox Checkout — Pench Foods</title>
+  <style>
+    * {{ box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }}
+    body {{
+      margin: 0; padding: 32px 16px; background: #0f172a; color: #f8fafc;
+      display: flex; justify-content: center; align-items: center; min-height: 100vh;
+    }}
+    .card {{
+      width: 100%; max-width: 500px; background: #1e293b; border: 1px solid #334155;
+      border-radius: 16px; padding: 28px; box-shadow: 0 20px 40px rgba(0,0,0,0.4);
+    }}
+    .badge {{
+      display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px;
+      font-weight: 700; background: rgba(245, 158, 11, 0.18); color: #fbbf24;
+      letter-spacing: 0.04em; text-transform: uppercase;
+    }}
+    h1 {{ margin: 12px 0 4px; font-size: 20px; }}
+    p.sub {{ margin: 0 0 20px; font-size: 13px; color: #94a3b8; line-height: 1.45; }}
+    .amount-box {{
+      background: #0b1120; border: 1px solid #334155; border-radius: 12px;
+      padding: 16px; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center;
+    }}
+    .amount-box .val {{ font-size: 24px; font-weight: 800; color: #34d399; }}
+    .meta {{ font-size: 12px; color: #cbd5e1; margin-bottom: 20px; background: #0b1120; padding: 12px 14px; border-radius: 10px; border: 1px solid #1e293b; }}
+    .meta div {{ display: flex; justify-content: space-between; padding: 4px 0; border-bottom: 1px solid #1e293b; }}
+    .meta div:last-child {{ border-bottom: none; }}
+    .meta span.k {{ color: #64748b; font-weight: 600; }}
+    .btn {{
+      width: 100%; border: none; padding: 13px 18px; border-radius: 10px;
+      font-weight: 700; font-size: 14px; cursor: pointer; margin-bottom: 10px;
+    }}
+    .btn-success {{ background: #10b981; color: #fff; }}
+    .btn-success:hover {{ background: #059669; }}
+    .btn-fail {{ background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.35); }}
+    .btn-fail:hover {{ background: rgba(239, 68, 68, 0.25); }}
+    select {{
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155;
+      background: #0b1120; color: #f8fafc; font-size: 13px; margin-bottom: 16px;
+    }}
+    label {{ display: block; font-size: 12px; color: #94a3b8; margin-bottom: 6px; font-weight: 600; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">PayU Test Sandbox (Fallback Mode — test.payu.in 504)</span>
+    <h1>Pench Foods Checkout</h1>
+    <p class="sub">PayU's external sandbox (<code>test.payu.in</code>) is currently timing out, so this transaction was routed to the built-in Sandbox Simulator using the exact SHA-512 callback flow.</p>
+
+    <div class="amount-box">
+      <div>
+        <div style="font-size:12px;color:#94a3b8;font-weight:600;">TOTAL PAYABLE</div>
+        <div style="font-size:13px;color:#e2e8f0;margin-top:2px;">{html.escape(fields['productinfo'])}</div>
+      </div>
+      <div class="val">&#8377;{html.escape(fields['amount'])}</div>
+    </div>
+
+    <div class="meta">
+      <div><span class="k">Txn ID</span><span>{html.escape(fields['txnid'])}</span></div>
+      <div><span class="k">Customer</span><span>{html.escape(fields['firstname'])} ({html.escape(fields['phone'])})</span></div>
+      <div><span class="k">Purpose</span><span>{html.escape(fields['udf4'] or 'order')}</span></div>
+      <div><span class="k">Request Hash Valid</span><span style="color:{'#34d399' if hash_valid else '#f87171'};">{'YES (SHA-512 Verified)' if hash_valid else 'MISMATCH'}</span></div>
+    </div>
+
+    <form id="simForm" method="POST" action="{html.escape(fields['surl'])}">
+      {hidden_inputs}
+      <input type="hidden" id="simStatus" name="status" value="success" />
+      <input type="hidden" id="simHash" name="hash" value="{html.escape(success_hash)}" />
+      <input type="hidden" name="mihpayid" value="{html.escape(mihpayid)}" />
+      <input type="hidden" name="bank_ref_num" value="{html.escape(bank_ref)}" />
+      <input type="hidden" id="simError" name="error_Message" value="No Error" />
+
+      <label for="simMode">Payment Method to Simulate</label>
+      <select id="simMode" name="mode">
+        <option value="UPI">UPI (Google Pay / PhonePe / Paytm)</option>
+        <option value="CC">Credit / Debit Card</option>
+        <option value="NB">NetBanking</option>
+      </select>
+
+      <button type="button" class="btn btn-success" onclick="submitOutcome(true)">
+        &#10003; Complete Test Payment (&#8377;{html.escape(fields['amount'])})
+      </button>
+      <button type="button" class="btn btn-fail" onclick="submitOutcome(false)">
+        &#10005; Simulate Payment Failure / Declined
+      </button>
+    </form>
+  </div>
+  <script>
+    function submitOutcome(isSuccess) {{
+      const form = document.getElementById("simForm");
+      document.getElementById("simStatus").value = isSuccess ? "success" : "failure";
+      document.getElementById("simHash").value = isSuccess ? "{html.escape(success_hash)}" : "{html.escape(failure_hash)}";
+      document.getElementById("simError").value = isSuccess ? "No Error" : "Simulated user cancellation / bank decline in sandbox";
+      form.action = isSuccess ? "{html.escape(fields['surl'])}" : "{html.escape(fields['furl'])}";
+      form.submit();
+    }}
+  </script>
+</body>
+</html>"""
+        return HttpResponse(page_html, content_type="text/html; charset=utf-8")
+
+    def post(self, request):
+        data = {k: request.data.get(k) for k in request.data.keys()}
+        return self._render_checkout(request, data)
+
+    def get(self, request):
+        data = {k: request.query_params.get(k) for k in request.query_params.keys()}
+        return self._render_checkout(request, data)
 
 
 class HandlingFeeSlabsView(APIView):
