@@ -12,12 +12,52 @@ from .models import (
 )
 
 
+def _extract_warehouse_coords(validated_data):
+    """Extract optional latitude/longitude from GeoJSON `location` payload."""
+    location = validated_data.pop("location", None)
+    if isinstance(location, dict):
+        coords = location.get("coordinates")
+        if isinstance(coords, (list, tuple)) and len(coords) >= 2:
+            lng, lat = coords[0], coords[1]
+            if validated_data.get("longitude") is None and lng is not None:
+                validated_data["longitude"] = lng
+            if validated_data.get("latitude") is None and lat is not None:
+                validated_data["latitude"] = lat
+
+
 class WarehouseSerializer(serializers.ModelSerializer):
     drivers = serializers.SerializerMethodField(read_only=True)
+    drivers_count = serializers.SerializerMethodField(read_only=True)
+    latitude = serializers.FloatField(required=False, allow_null=True)
+    longitude = serializers.FloatField(required=False, allow_null=True)
+    location = serializers.DictField(write_only=True, required=False)
 
     class Meta:
         model = Warehouse
-        fields = ["id", "name", "address", "is_active", "drivers"]
+        fields = [
+            "id",
+            "name",
+            "address",
+            "latitude",
+            "longitude",
+            "location",
+            "is_active",
+            "drivers",
+            "drivers_count",
+        ]
+
+    def create(self, validated_data):
+        _extract_warehouse_coords(validated_data)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        _extract_warehouse_coords(validated_data)
+        return super().update(instance, validated_data)
+
+    def get_drivers_count(self, obj):
+        if hasattr(obj, "annotated_drivers_count"):
+            return obj.annotated_drivers_count
+        return obj.drivers.count()
 
     def get_drivers(self, obj):
         try:
@@ -49,11 +89,25 @@ class WarehouseSerializer(serializers.ModelSerializer):
 
 
 class WarehouseListSerializer(serializers.ModelSerializer):
-    """Lightweight serializer for Warehouse list views — no per-warehouse driver queries."""
+    """Lightweight serializer for Warehouse list views — uses annotated driver counts."""
+
+    drivers_count = serializers.IntegerField(
+        source="annotated_drivers_count", read_only=True, default=0
+    )
+    latitude = serializers.FloatField(read_only=True)
+    longitude = serializers.FloatField(read_only=True)
 
     class Meta:
         model = Warehouse
-        fields = ["id", "name", "address", "is_active"]
+        fields = [
+            "id",
+            "name",
+            "address",
+            "latitude",
+            "longitude",
+            "is_active",
+            "drivers_count",
+        ]
 
 
 class RawMaterialSerializer(serializers.ModelSerializer):

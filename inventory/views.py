@@ -144,6 +144,13 @@ class WarehouseViewSet(viewsets.ModelViewSet):
     serializer_class = WarehouseSerializer
     permission_classes = [IsERPUser]
 
+    def get_queryset(self):
+        from django.db.models import Count
+
+        return Warehouse.objects.annotate(
+            annotated_drivers_count=Count("drivers", distinct=True)
+        ).order_by("name")
+
     def get_serializer_class(self):
         if self.action == "list":
             return WarehouseListSerializer
@@ -186,7 +193,31 @@ class WarehouseViewSet(viewsets.ModelViewSet):
             3-tier demand calculation for a single date.
             Returns dict of {product_id: quantity} and a string indicating the source tier.
             """
-            # Tier 1: Check if routes have been generated for this warehouse + date
+            from orders.models import Route as OrderRoute, RouteStop
+
+            # Tier 1a: Check active operational routes (orders.models.Route) for drivers at this warehouse
+            order_routes = OrderRoute.objects.filter(
+                driver__driver_profile__warehouse=warehouse,
+                delivery_date=target_date,
+            )
+            if order_routes.exists():
+                order_ids = list(
+                    RouteStop.objects.filter(route__in=order_routes).values_list(
+                        "order_id", flat=True
+                    )
+                )
+                if order_ids:
+                    demand = (
+                        OrderItem.objects.filter(order_id__in=order_ids)
+                        .values("product_id")
+                        .annotate(total_qty=Sum("quantity"))
+                    )
+                    return {
+                        item["product_id"]: float(item["total_qty"] or 0)
+                        for item in demand
+                    }, "routes"
+
+            # Tier 1b: Fallback to routing.models.Route if populated
             routes = Route.objects.filter(
                 warehouse=warehouse, delivery_date=target_date
             )
@@ -202,13 +233,20 @@ class WarehouseViewSet(viewsets.ModelViewSet):
                         .annotate(total_qty=Sum("quantity"))
                     )
                     return {
-                        item["product_id"]: item["total_qty"] for item in demand
+                        item["product_id"]: float(item["total_qty"] or 0)
+                        for item in demand
                     }, "routes"
 
             # Tier 2: Check if orders exist for this date (but routes not generated yet)
             pending_orders = Order.objects.filter(
                 scheduled_delivery_date=target_date,
-                status__in=[OrderStatus.PENDING, OrderStatus.CONFIRMED],
+                status__in=[
+                    OrderStatus.PENDING,
+                    OrderStatus.CONFIRMED,
+                    OrderStatus.DISPATCHED,
+                    OrderStatus.IN_TRANSIT,
+                    OrderStatus.DELIVERED,
+                ],
             )
             if pending_orders.exists():
                 demand = (
@@ -217,7 +255,8 @@ class WarehouseViewSet(viewsets.ModelViewSet):
                     .annotate(total_qty=Sum("quantity"))
                 )
                 return {
-                    item["product_id"]: item["total_qty"] for item in demand
+                    item["product_id"]: float(item["total_qty"] or 0)
+                    for item in demand
                 }, "orders"
 
             # Tier 3: No orders yet — predict from active subscriptions
@@ -239,7 +278,9 @@ class WarehouseViewSet(viewsets.ModelViewSet):
 
                 for item in sub.items.all():
                     pid = item.product_id
-                    predicted_demand[pid] = predicted_demand.get(pid, 0) + item.quantity
+                    predicted_demand[pid] = predicted_demand.get(pid, 0.0) + float(
+                        item.quantity or 0
+                    )
 
             return predicted_demand, "subscriptions"
 
@@ -263,7 +304,8 @@ class WarehouseViewSet(viewsets.ModelViewSet):
             .annotate(total_qty=Sum("quantity"))
         )
         dispatched_map = {
-            item["product_id"]: item["total_qty"] for item in dispatched_items
+            item["product_id"]: float(item["total_qty"] or 0)
+            for item in dispatched_items
         }
 
         # Perform Derived Demand Rollups to Raw Materials
@@ -278,7 +320,7 @@ class WarehouseViewSet(viewsets.ModelViewSet):
         all_products = {
             p.id: p
             for p in ProductModel.objects.filter(is_active=True).select_related(
-                "bottle_type"
+                "bottle_type", "raw_material"
             )
         }
 
@@ -305,19 +347,19 @@ class WarehouseViewSet(viewsets.ModelViewSet):
 
             if pid in today_demands:
                 raw_today_demands[rm_id] = raw_today_demands.get(rm_id, 0.0) + (
-                    today_demands[pid] * conversion_factor
+                    float(today_demands[pid]) * conversion_factor
                 )
             if pid in tomorrow_demands:
                 raw_tomorrow_demands[rm_id] = raw_tomorrow_demands.get(rm_id, 0.0) + (
-                    tomorrow_demands[pid] * conversion_factor
+                    float(tomorrow_demands[pid]) * conversion_factor
                 )
             if pid in day_after_demands:
                 raw_day_after_demands[rm_id] = raw_day_after_demands.get(rm_id, 0.0) + (
-                    day_after_demands[pid] * conversion_factor
+                    float(day_after_demands[pid]) * conversion_factor
                 )
             if pid in dispatched_map:
                 raw_dispatched_map[rm_id] = raw_dispatched_map.get(rm_id, 0.0) + (
-                    dispatched_map[pid] * conversion_factor
+                    float(dispatched_map[pid]) * conversion_factor
                 )
 
         # Build stock lookup mapped to raw materials
@@ -427,8 +469,9 @@ class WarehouseViewSet(viewsets.ModelViewSet):
         movement_type = request.data.get("movement_type")  # inbound or adjustment
         reference = request.data.get("reference", "")
         notes = request.data.get("notes", "")
+        reorder_level_raw = request.data.get("reorder_level")
 
-        if not raw_material_id or quantity is None or not movement_type:
+        if not raw_material_id or (quantity is None and reorder_level_raw is None) or not movement_type:
             return Response(
                 {
                     "detail": 'Fields "raw_material", "quantity", and "movement_type" are required.'
@@ -437,12 +480,22 @@ class WarehouseViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            qty_int = int(quantity)
+            qty_int = int(quantity) if quantity is not None else 0
         except ValueError:
             return Response(
                 {"detail": "Quantity must be a valid integer."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        reorder_level_int = None
+        if reorder_level_raw is not None and reorder_level_raw != "":
+            try:
+                reorder_level_int = max(0, int(reorder_level_raw))
+            except ValueError:
+                return Response(
+                    {"detail": "Reorder level must be a valid non-negative integer."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         if movement_type not in ["inbound", "adjustment"]:
             return Response(
@@ -465,7 +518,10 @@ class WarehouseViewSet(viewsets.ModelViewSet):
             stock, created = Stock.objects.get_or_create(
                 warehouse=warehouse,
                 raw_material=raw_material,
-                defaults={"quantity": 0, "reorder_level": 10},
+                defaults={
+                    "quantity": 0,
+                    "reorder_level": reorder_level_int if reorder_level_int is not None else 10,
+                },
             )
 
             # Update stock quantity
@@ -483,24 +539,30 @@ class WarehouseViewSet(viewsets.ModelViewSet):
             if stock.quantity < 0:
                 stock.quantity = 0
 
+            if reorder_level_int is not None:
+                stock.reorder_level = reorder_level_int
+
             stock.save()
 
-            # Record stock movement log
-            movement = StockMovement.objects.create(
-                warehouse=warehouse,
-                raw_material=raw_material,
-                movement_type=movement_type,
-                quantity=qty_int,
-                reference=reference,
-                notes=notes,
-                recorded_by=request.user if not request.user.is_anonymous else None,
-            )
+            # Record stock movement log (skip empty 0-qty log if only updating reorder_level)
+            movement = None
+            if qty_int != 0:
+                movement = StockMovement.objects.create(
+                    warehouse=warehouse,
+                    raw_material=raw_material,
+                    movement_type=movement_type,
+                    quantity=qty_int,
+                    reference=reference,
+                    notes=notes,
+                    recorded_by=request.user if not request.user.is_anonymous else None,
+                )
 
         return Response(
             {
                 "detail": "Stock level updated successfully.",
                 "current_stock": stock.quantity,
-                "movement": StockMovementSerializer(movement).data,
+                "reorder_level": stock.reorder_level,
+                "movement": StockMovementSerializer(movement).data if movement else None,
             },
             status=status.HTTP_200_OK,
         )
