@@ -15,6 +15,53 @@ def _driver_display_name(user):
     return user.get_full_name().strip() or user.username
 
 
+def _serialize_subscriptions_summary(obj):
+    """
+    Returns compact active/paused subscription summaries (frequency, custom days,
+    pause state, and items with quantities) for customer directory and detail tabs.
+    """
+    from core.quantities import format_quantity
+    from subscriptions.models import SubscriptionStatus
+
+    if hasattr(obj, "active_or_paused_subscriptions"):
+        subs = obj.active_or_paused_subscriptions
+    else:
+        subs = [
+            s
+            for s in obj.subscriptions.all()
+            if s.status in (SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED)
+        ]
+        subs.sort(key=lambda s: (0 if s.status == SubscriptionStatus.ACTIVE else 1))
+
+    result = []
+    for sub in subs:
+        items = [
+            {
+                "id": str(item.id),
+                "product_id": str(item.product_id),
+                "product_name": item.product.name if item.product else "",
+                "quantity": float(item.quantity),
+                "quantity_display": format_quantity(item.quantity),
+            }
+            for item in sub.items.all()
+        ]
+        result.append(
+            {
+                "id": str(sub.id),
+                "status": sub.status,
+                "status_display": sub.get_status_display(),
+                "frequency": sub.frequency,
+                "frequency_display": sub.get_frequency_display(),
+                "custom_days": sub.custom_days or [],
+                "is_paused": bool(sub.is_paused),
+                "pause_start": sub.pause_start.isoformat() if sub.pause_start else None,
+                "pause_end": sub.pause_end.isoformat() if sub.pause_end else None,
+                "items": items,
+            }
+        )
+    return result
+
+
 class CustomerSerializer(serializers.ModelSerializer):
     latitude = serializers.FloatField(required=False, allow_null=True)
     longitude = serializers.FloatField(required=False, allow_null=True)
@@ -25,6 +72,7 @@ class CustomerSerializer(serializers.ModelSerializer):
     dashboard = serializers.SerializerMethodField()
     product_rates = serializers.SerializerMethodField()
     bottle_balances = serializers.SerializerMethodField()
+    subscriptions_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = Customer
@@ -52,6 +100,7 @@ class CustomerSerializer(serializers.ModelSerializer):
             "effective_driver",
             "username",
             "bottle_balances",
+            "subscriptions_summary",
         ]
         read_only_fields = ["id", "qr_code_id", "created_at"]
 
@@ -62,6 +111,9 @@ class CustomerSerializer(serializers.ModelSerializer):
 
     def get_assigned_driver_name(self, obj):
         return _driver_display_name(obj.assigned_driver)
+
+    def get_subscriptions_summary(self, obj):
+        return _serialize_subscriptions_summary(obj)
 
     def get_effective_driver(self, obj):
         driver = obj.effective_driver
@@ -374,6 +426,7 @@ class CustomerListSerializer(serializers.ModelSerializer):
     username = serializers.CharField(source="user.username", read_only=True, default=None)
     dashboard = serializers.SerializerMethodField()
     bottle_balances = serializers.SerializerMethodField()
+    subscriptions_summary = serializers.SerializerMethodField()
 
     class Meta:
         model = Customer
@@ -398,11 +451,15 @@ class CustomerListSerializer(serializers.ModelSerializer):
             "dashboard",
             "username",
             "bottle_balances",
+            "subscriptions_summary",
         ]
         read_only_fields = ["id", "qr_code_id", "created_at"]
 
     def get_assigned_driver_name(self, obj):
         return _driver_display_name(obj.assigned_driver)
+
+    def get_subscriptions_summary(self, obj):
+        return _serialize_subscriptions_summary(obj)
 
     def get_dashboard(self, obj):
         return {

@@ -1247,3 +1247,65 @@ class CustomerDedicatedDriverTestCase(TenantTestCase):
         self.assertEqual(names({"rider": "none"}), {no_zone.name, zone_without_driver.name})
         self.assertEqual(names({"rider": self.new_driver.id}), {self.cust.name, rescued.name})
         self.assertEqual(names({"rider": self.zone_driver.id}), {self.other_cust.name})
+
+    def test_list_includes_subscriptions_summary_and_frequency_filter(self):
+        import datetime
+        from decimal import Decimal
+        from inventory.models import Product
+        from subscriptions.models import (
+            DeliveryFrequency,
+            Subscription,
+            SubscriptionItem,
+            SubscriptionStatus,
+        )
+
+        connection.set_tenant(self.tenant)
+        milk = Product.objects.create(name="Cow Milk 1L", sku="MILK-1L-TEST", unit_price=Decimal("70.00"))
+        curd = Product.objects.create(name="Fresh Curd 500g", sku="CURD-500-TEST", unit_price=Decimal("40.00"))
+
+        daily_sub = Subscription.objects.create(
+            customer=self.cust,
+            status=SubscriptionStatus.ACTIVE,
+            frequency=DeliveryFrequency.DAILY,
+            start_date=datetime.date.today(),
+        )
+        SubscriptionItem.objects.create(subscription=daily_sub, product=milk, quantity=Decimal("1.50"))
+
+        custom_sub = Subscription.objects.create(
+            customer=self.other_cust,
+            status=SubscriptionStatus.ACTIVE,
+            frequency=DeliveryFrequency.CUSTOM,
+            custom_days=[0, 2, 4],
+            start_date=datetime.date.today(),
+        )
+        SubscriptionItem.objects.create(subscription=custom_sub, product=curd, quantity=Decimal("2.00"))
+
+        # Cancelled subscription should be excluded from subscriptions_summary
+        cancelled_sub = Subscription.objects.create(
+            customer=self.cust,
+            status=SubscriptionStatus.CANCELLED,
+            frequency=DeliveryFrequency.ALTERNATE,
+            start_date=datetime.date.today(),
+        )
+        SubscriptionItem.objects.create(subscription=cancelled_sub, product=curd, quantity=Decimal("1.00"))
+
+        resp = self.client.get("/api/erp/customers/", {"paginate": "false"})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        by_name = {row["name"]: row for row in resp.data}
+
+        cust_subs = by_name[self.cust.name]["subscriptions_summary"]
+        self.assertEqual(len(cust_subs), 1)
+        self.assertEqual(cust_subs[0]["frequency"], "daily")
+        self.assertEqual(cust_subs[0]["items"][0]["product_name"], "Cow Milk 1L")
+        self.assertEqual(cust_subs[0]["items"][0]["quantity_display"], "1.5")
+
+        other_subs = by_name[self.other_cust.name]["subscriptions_summary"]
+        self.assertEqual(len(other_subs), 1)
+        self.assertEqual(other_subs[0]["frequency"], "custom")
+        self.assertEqual(other_subs[0]["custom_days"], [0, 2, 4])
+        self.assertEqual(other_subs[0]["items"][0]["quantity_display"], "2")
+
+        # Frequency filter
+        filtered = self.client.get("/api/erp/customers/", {"paginate": "false", "frequency": "custom"})
+        self.assertEqual(filtered.status_code, 200, filtered.data)
+        self.assertEqual([c["name"] for c in filtered.data], [self.other_cust.name])

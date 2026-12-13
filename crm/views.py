@@ -36,7 +36,7 @@ class CustomerPagination(PageNumberPagination):
 
 class CustomerViewSet(viewsets.ModelViewSet):
     queryset = Customer.objects.filter(is_active=True).select_related("zone__assigned_driver", "assigned_driver", "user").prefetch_related(
-        "custom_prices", "subscriptions", "monthly_bills", "orders"
+        "custom_prices", "subscriptions__items__product", "monthly_bills", "orders"
     )
     serializer_class = CustomerSerializer
     pagination_class = CustomerPagination
@@ -50,7 +50,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         if self.action == "list":
             import re
             from django.db import models
-            from django.db.models import OuterRef, Subquery, IntegerField, DecimalField, Count, Sum, F, Value
+            from django.db.models import OuterRef, Subquery, IntegerField, DecimalField, Count, Sum, F, Value, Prefetch
             from django.db.models.functions import Coalesce
             from subscriptions.models import Subscription, SubscriptionStatus
             from finance.models import MonthlyBill, BillStatus
@@ -74,10 +74,20 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 customer=OuterRef("pk")
             ).values("customer").annotate(count=Count("id")).values("count")
 
+            active_subs_prefetch = Prefetch(
+                "subscriptions",
+                queryset=Subscription.objects.filter(
+                    status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED]
+                )
+                .prefetch_related("items__product")
+                .order_by("status", "-created_at"),
+                to_attr="active_or_paused_subscriptions",
+            )
+
             qs = (
                 Customer.objects.filter(is_active=True)
                 .select_related("zone__assigned_driver", "assigned_driver", "user")
-                .prefetch_related("bottle_balances__bottle_type")
+                .prefetch_related("bottle_balances__bottle_type", active_subs_prefetch)
                 .annotate(
                     annotated_active_subs=Coalesce(Subquery(active_subs_sub, output_field=IntegerField()), 0),
                     annotated_pending_balance=Coalesce(
@@ -147,6 +157,14 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 qs = qs.filter(is_active=True)
             elif status_param == "inactive":
                 qs = qs.filter(is_active=False)
+
+            # Subscription frequency filter (daily, alternate, weekdays, weekends, custom)
+            frequency = self.request.query_params.get("frequency")
+            if frequency:
+                qs = qs.filter(
+                    subscriptions__status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED],
+                    subscriptions__frequency=frequency,
+                ).distinct()
 
             return qs.order_by("name")
 
