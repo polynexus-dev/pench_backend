@@ -34,8 +34,17 @@ class CustomerPagination(PageNumberPagination):
         })
 
 
+def _exclude_anonymized_customers(qs):
+    """Exclude GDPR self-deleted / anonymized accounts from admin directory views."""
+    from django.db.models import Q
+
+    return qs.exclude(
+        Q(name__startswith="Deleted customer ") & (Q(phone="") | Q(phone__isnull=True))
+    )
+
+
 class CustomerViewSet(viewsets.ModelViewSet):
-    queryset = Customer.objects.filter(is_active=True).select_related("zone__assigned_driver", "assigned_driver", "user").prefetch_related(
+    queryset = Customer.objects.all().select_related("zone__assigned_driver", "assigned_driver", "user").prefetch_related(
         "custom_prices", "subscriptions__items__product", "monthly_bills", "orders"
     )
     serializer_class = CustomerSerializer
@@ -84,8 +93,8 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 to_attr="active_or_paused_subscriptions",
             )
 
-            qs = (
-                Customer.objects.filter(is_active=True)
+            qs = _exclude_anonymized_customers(
+                Customer.objects.all()
                 .select_related("zone__assigned_driver", "assigned_driver", "user")
                 .prefetch_related("bottle_balances__bottle_type", active_subs_prefetch)
                 .annotate(
@@ -99,12 +108,25 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 )
             )
 
-            # Mode filter: subscribed vs leads
+            # Mode & status filtering:
+            # - mode="deactivated" or status="inactive" shows admin-deactivated accounts
+            # - mode="subscribed" / "leads" default to active accounts unless status="all"
             mode = self.request.query_params.get("mode")
-            if mode == "leads":
-                qs = qs.filter(annotated_active_subs=0)
-            elif mode == "subscribed":
-                qs = qs.filter(annotated_active_subs__gt=0)
+            status_param = self.request.query_params.get("status")
+
+            if mode == "deactivated" or status_param == "inactive":
+                qs = qs.filter(is_active=False)
+            elif status_param == "all":
+                if mode == "leads":
+                    qs = qs.filter(annotated_active_subs=0)
+                elif mode == "subscribed":
+                    qs = qs.filter(annotated_active_subs__gt=0)
+            else:
+                qs = qs.filter(is_active=True)
+                if mode == "leads":
+                    qs = qs.filter(annotated_active_subs=0)
+                elif mode == "subscribed":
+                    qs = qs.filter(annotated_active_subs__gt=0)
 
             # Alphabet letter filter
             letter = self.request.query_params.get("letter")
@@ -151,12 +173,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
 
                 qs = qs.filter(driver_customer_q(rider))
 
-            # Status filter
-            status_param = self.request.query_params.get("status")
-            if status_param == "active":
-                qs = qs.filter(is_active=True)
-            elif status_param == "inactive":
-                qs = qs.filter(is_active=False)
+            # (Status filter already handled above with mode)
 
             # Subscription frequency filter (daily, alternate, weekdays, weekends, custom)
             frequency = self.request.query_params.get("frequency")
@@ -194,12 +211,21 @@ class CustomerViewSet(viewsets.ModelViewSet):
         active_count = Customer.objects.filter(is_active=True, id__in=active_customer_ids).count()
         total_count = Customer.objects.filter(is_active=True).count()
         leads_count = max(0, total_count - active_count)
+        deactivated_count = _exclude_anonymized_customers(Customer.objects.filter(is_active=False)).count()
 
-        qs = Customer.objects.filter(is_active=True)
-        if mode == "leads":
-            qs = qs.exclude(id__in=active_customer_ids)
-        elif mode == "subscribed":
-            qs = qs.filter(id__in=active_customer_ids)
+        if mode == "deactivated":
+            qs = _exclude_anonymized_customers(Customer.objects.filter(is_active=False))
+            all_count = deactivated_count
+        else:
+            qs = Customer.objects.filter(is_active=True)
+            if mode == "leads":
+                qs = qs.exclude(id__in=active_customer_ids)
+                all_count = leads_count
+            elif mode == "subscribed":
+                qs = qs.filter(id__in=active_customer_ids)
+                all_count = active_count
+            else:
+                all_count = total_count
 
         letter_rows = (
             qs.annotate(first_char=Upper(Substr("name", 1, 1)))
@@ -207,7 +233,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
             .annotate(cnt=Count("id"))
         )
         letter_counts = {
-            "ALL": active_count if mode == "subscribed" else (leads_count if mode == "leads" else total_count)
+            "ALL": all_count
         }
         for r in letter_rows:
             fc = (r["first_char"] or "").strip().upper()
@@ -222,6 +248,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
             "total_customers": total_count,
             "active_subscribers": active_count,
             "leads": leads_count,
+            "deactivated": deactivated_count,
             "letter_counts": letter_counts,
         })
 
@@ -967,7 +994,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         from django.http import HttpResponse
         from PIL import Image, ImageDraw
 
-        customers = self.get_queryset()
+        customers = self.get_queryset().filter(is_active=True)
 
         # Extract customer IDs for filtering
         customer_ids = None
@@ -1895,7 +1922,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
         """
         Endpoint to retrieve customers currently in trial mode (is_new=True and trial_approved=False).
         """
-        queryset = self.get_queryset().filter(is_new=True, trial_approved=False)
+        queryset = self.get_queryset().filter(is_active=True, is_new=True, trial_approved=False)
         page = self.paginate_queryset(queryset)
         if page is not None:
             serializer = self.get_serializer(page, many=True)
@@ -1911,6 +1938,11 @@ class CustomerViewSet(viewsets.ModelViewSet):
         Sets trial_approved = True and creates a trial order.
         """
         customer = self.get_object()
+        if not customer.is_active:
+            return Response(
+                {"detail": "Cannot approve trial deliveries for a deactivated customer. Please activate the account first."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         if not customer.is_new:
             return Response(
                 {"detail": "Customer is not in trial mode (already subscribed)."},
@@ -2123,7 +2155,7 @@ class CustomerViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        customers_qs = Customer.objects.filter(id__in=cleaned_ids, is_new=True)
+        customers_qs = Customer.objects.filter(id__in=cleaned_ids, is_new=True, is_active=True)
         if not customers_qs.exists():
             return Response(
                 {"detail": "No trial customers found matching the provided IDs."},

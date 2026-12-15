@@ -1309,3 +1309,117 @@ class CustomerDedicatedDriverTestCase(TenantTestCase):
         filtered = self.client.get("/api/erp/customers/", {"paginate": "false", "frequency": "custom"})
         self.assertEqual(filtered.status_code, 200, filtered.data)
         self.assertEqual([c["name"] for c in filtered.data], [self.other_cust.name])
+
+    def test_deactivate_and_reactivate_customer_lifecycle(self):
+        import datetime
+        from decimal import Decimal
+        from orders.models import Order, OrderStatus
+        from subscriptions.models import DeliveryFrequency, Subscription, SubscriptionStatus
+
+        connection.set_tenant(self.tenant)
+        User = get_user_model()
+        cust_user = User.objects.create_user(
+            username="deact_cust_user",
+            email="deact_user@example.com",
+            password="pwd",
+            phone="9000000099",
+            is_customer=True,
+            tenant_schema="test",
+        )
+        connection.set_tenant(self.tenant)
+        self.cust.user = cust_user
+        self.cust.save(update_fields=["user"])
+
+        sub = Subscription.objects.create(
+            customer=self.cust,
+            status=SubscriptionStatus.ACTIVE,
+            frequency=DeliveryFrequency.DAILY,
+            start_date=datetime.date.today(),
+        )
+        pending_order = Order.objects.create(
+            customer=self.cust,
+            scheduled_delivery_date=datetime.date.today(),
+            status=OrderStatus.PENDING,
+            delivery_address="Test Address",
+            total=Decimal("80.00"),
+        )
+        delivered_order = Order.objects.create(
+            customer=self.cust,
+            scheduled_delivery_date=datetime.date.today() - datetime.timedelta(days=1),
+            status=OrderStatus.DELIVERED,
+            delivery_address="Test Address",
+            total=Decimal("80.00"),
+        )
+
+        # Anonymized self-deleted account should be excluded from deactivated listings/stats
+        anon = Customer.objects.create(
+            name="Deleted customer 12345678",
+            phone="",
+            is_active=False,
+        )
+
+        # Deactivate customer via API
+        resp = self.client.patch(
+            f"/api/erp/customers/{self.cust.id}/",
+            {"is_active": False},
+            format="json",
+            HTTP_HOST="tenant.test.com",
+        )
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertFalse(resp.data["is_active"])
+
+        sub.refresh_from_db()
+        pending_order.refresh_from_db()
+        delivered_order.refresh_from_db()
+        cust_user.refresh_from_db()
+
+        self.assertEqual(sub.status, SubscriptionStatus.CANCELLED)
+        self.assertEqual(pending_order.status, OrderStatus.CANCELLED)
+        self.assertEqual(delivered_order.status, OrderStatus.DELIVERED)
+        self.assertFalse(cust_user.is_active)
+
+        # Appears in Deactivated tab (mode=deactivated), not Leads/Subscribed, and excludes anonymized
+        deact_list = self.client.get(
+            "/api/erp/customers/",
+            {"paginate": "false", "mode": "deactivated"},
+            HTTP_HOST="tenant.test.com",
+        )
+        self.assertEqual(deact_list.status_code, 200)
+        self.assertEqual([c["id"] for c in deact_list.data], [str(self.cust.id)])
+
+        leads_list = self.client.get(
+            "/api/erp/customers/",
+            {"paginate": "false", "mode": "leads"},
+            HTTP_HOST="tenant.test.com",
+        )
+        self.assertNotIn(str(self.cust.id), [c["id"] for c in leads_list.data])
+
+        stats_resp = self.client.get(
+            "/api/erp/customers/stats/",
+            {"mode": "deactivated"},
+            HTTP_HOST="tenant.test.com",
+        )
+        self.assertEqual(stats_resp.status_code, 200)
+        self.assertEqual(stats_resp.data["deactivated"], 1)
+        self.assertEqual(stats_resp.data["letter_counts"]["ALL"], 1)
+
+        # Detail endpoint still resolves so admin can inspect/reactivate
+        detail_resp = self.client.get(
+            f"/api/erp/customers/{self.cust.id}/",
+            HTTP_HOST="tenant.test.com",
+        )
+        self.assertEqual(detail_resp.status_code, 200)
+
+        # Reactivate customer restores user login and removes from Deactivated tab
+        react_resp = self.client.patch(
+            f"/api/erp/customers/{self.cust.id}/",
+            {"is_active": True},
+            format="json",
+            HTTP_HOST="tenant.test.com",
+        )
+        self.assertEqual(react_resp.status_code, 200, react_resp.data)
+        self.assertTrue(react_resp.data["is_active"])
+        cust_user.refresh_from_db()
+        self.assertTrue(cust_user.is_active)
+
+        self.assertNotEqual(anon.id, self.cust.id)

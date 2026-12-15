@@ -9,6 +9,61 @@ except ImportError:
     Point = None
 
 
+def _sync_customer_active_state(customer, was_active: bool):
+    """
+    Reconciles subscriptions, undelivered orders, route stops, and linked login
+    access whenever a Customer's `is_active` flag changes.
+    Historical orders, monthly bills, and bottle balances are preserved so finance
+    can still collect pending dues and recover unreturned bottles.
+    """
+    from django.utils import timezone
+    from orders.models import Order, OrderStatus, RouteStop
+    from subscriptions.models import Subscription, SubscriptionStatus
+
+    if was_active and not customer.is_active:
+        Subscription.objects.filter(
+            customer=customer,
+            status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED],
+        ).update(
+            status=SubscriptionStatus.CANCELLED,
+            is_paused=False,
+            updated_at=timezone.now(),
+        )
+
+        orders_to_cancel = Order.objects.filter(
+            customer=customer,
+            status__in=[OrderStatus.PENDING, OrderStatus.CONFIRMED],
+        )
+        RouteStop.objects.filter(
+            order__in=orders_to_cancel,
+            route__is_completed=False,
+            route__started_at__isnull=True,
+        ).delete()
+        orders_to_cancel.update(status=OrderStatus.CANCELLED)
+
+        if customer.user_id:
+            from django_tenants.utils import schema_context
+
+            with schema_context("public"):
+                user = customer.user
+                if (
+                    user
+                    and not (user.is_staff or user.is_superuser or user.is_erp_user or user.is_driver)
+                    and user.is_active
+                ):
+                    user.is_active = False
+                    user.save(update_fields=["is_active"])
+    elif not was_active and customer.is_active:
+        if customer.user_id:
+            from django_tenants.utils import schema_context
+
+            with schema_context("public"):
+                user = customer.user
+                if user and not user.is_active:
+                    user.is_active = True
+                    user.save(update_fields=["is_active"])
+
+
 def _driver_display_name(user):
     if not user:
         return None
@@ -374,7 +429,13 @@ class CustomerSerializer(serializers.ModelSerializer):
             else:
                 instance.location = {"lat": float(lat), "lng": float(lng)}
 
-        updated_instance = super().update(instance, validated_data)
+        from django.db import transaction
+
+        was_active = instance.is_active
+        with transaction.atomic():
+            updated_instance = super().update(instance, validated_data)
+            if was_active != updated_instance.is_active:
+                _sync_customer_active_state(updated_instance, was_active)
 
         # Update custom prices if product_rates is provided
         product_rates_data = None

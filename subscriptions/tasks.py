@@ -47,10 +47,12 @@ def generate_city_orders(target_date):
         logger.info(f"Skipping order generation for {target_date}: City holiday.")
         return {"status": "skipped", "reason": "holiday"}
 
-    # 2. Get active subscriptions
+    # 2. Get active subscriptions for active customers
     active_subs = (
         Subscription.objects.filter(
-            status=SubscriptionStatus.ACTIVE, start_date__lte=target_date
+            status=SubscriptionStatus.ACTIVE,
+            start_date__lte=target_date,
+            customer__is_active=True,
         )
         .filter(models.Q(end_date__isnull=True) | models.Q(end_date__gte=target_date))
         .prefetch_related("items__product", "skip_dates")

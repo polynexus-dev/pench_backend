@@ -220,6 +220,19 @@ class OrderSerializer(serializers.ModelSerializer):
             and hasattr(user, "customer_profile")
             and user.customer_profile is not None
         )
+        if self.instance is None:
+            target_customer = attrs.get("customer") or (
+                user.customer_profile if is_customer else None
+            )
+            if target_customer is not None and not target_customer.is_active:
+                raise serializers.ValidationError(
+                    {
+                        "customer": (
+                            "Cannot place an order for a deactivated customer. "
+                            "Please activate the customer account first."
+                        )
+                    }
+                )
         if (
             self.instance is None
             and is_customer

@@ -626,7 +626,8 @@ class OrderViewSet(viewsets.ModelViewSet):
         # 1. Paused deliveries for today
         paused_subs = (
             Subscription.objects.filter(
-                status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED]
+                status__in=[SubscriptionStatus.ACTIVE, SubscriptionStatus.PAUSED],
+                customer__is_active=True,
             )
             .filter(
                 Q(pause_start__lte=today, pause_end__gte=today)
@@ -666,7 +667,10 @@ class OrderViewSet(viewsets.ModelViewSet):
 
         # Skip dates for today
         skip_dates = (
-            SubscriptionSkipDate.objects.filter(skip_date=today)
+            SubscriptionSkipDate.objects.filter(
+                skip_date=today,
+                subscription__customer__is_active=True,
+            )
             .select_related("subscription__customer")
             .prefetch_related("subscription__items__product")
         )
@@ -697,6 +701,7 @@ class OrderViewSet(viewsets.ModelViewSet):
             Order.objects.filter(
                 is_special=True,
                 scheduled_delivery_date=today,
+                customer__is_active=True,
             )
             .exclude(status=OrderStatus.CANCELLED)
             .select_related("customer")
@@ -740,7 +745,8 @@ class OrderViewSet(viewsets.ModelViewSet):
         # 3. Subscriptions created, paused, resumed or modified today
         subs_changed_today = (
             Subscription.objects.filter(
-                Q(created_at__gte=today_start) | Q(updated_at__gte=today_start)
+                Q(created_at__gte=today_start) | Q(updated_at__gte=today_start),
+                customer__is_active=True,
             )
             .select_related("customer")
             .prefetch_related("items__product")

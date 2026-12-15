@@ -48,10 +48,12 @@ def generate_daily_routes_for_date(target_date):
     """
     logger.info("Starting Daily Route Generation for Date: %s", target_date)
 
-    # 1. Fetch active subscriptions
+    # 1. Fetch active subscriptions for active customers
     active_subscriptions = (
         Subscription.objects.filter(
-            status=SubscriptionStatus.ACTIVE, start_date__lte=target_date
+            status=SubscriptionStatus.ACTIVE,
+            start_date__lte=target_date,
+            customer__is_active=True,
         )
         .select_related("customer")
         .prefetch_related("items__product")
@@ -150,6 +152,7 @@ def generate_daily_routes_for_date(target_date):
     # was never cleared (e.g. bulk-imported subscriptions skip the signal).
     pending_orders = Order.objects.filter(
         Q(customer__zone__isnull=False) | Q(customer__assigned_driver__isnull=False),
+        customer__is_active=True,
         scheduled_delivery_date=target_date,
         status__in=[OrderStatus.PENDING, OrderStatus.CONFIRMED],
     ).exclude(
@@ -320,7 +323,7 @@ def add_order_to_active_route_if_pending(order):
         return
 
     customer = getattr(order, "customer", None)
-    if not customer:
+    if not customer or not customer.is_active:
         return
 
     if customer.is_new and not customer.trial_approved and not order.subscription_id:
